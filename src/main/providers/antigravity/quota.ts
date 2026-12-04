@@ -6,6 +6,7 @@ import { normalizeQuotaPeriod } from '../../../shared/quotaDomain';
 import { defaultQuotaModeForModel, normalizeAntigravityModel } from './models';
 import { maskEmail, parseTimestampMs } from './pathUtils';
 import { resolveAntigravityPriceForModel } from './pricing';
+import { CLI_QUOTA_TIMEOUT_MS, readAntigravityCliQuota, type AntigravityCliQuotaResult } from './cliQuota';
 import {
   findAntigravityServersCached,
   getQuotaSummaryCached,
@@ -63,6 +64,8 @@ function stableModelId(model: string): string {
 }
 
 function summaryBucketDurationMs(bucket: AntigravityQuotaSummaryBucket): number | null {
+  if (bucket.window === '5h') return FIVE_HOURS_MS;
+  if (bucket.window === 'weekly' || bucket.window === '7d') return WEEK_MS;
   const text = `${bucket.bucketId ?? ''} ${bucket.displayName ?? ''}`.toLowerCase();
   if (text.includes('weekly') || text.includes('week') || text.includes('7d')) return WEEK_MS;
   if (text.includes('five hour') || text.includes('five-hour') || text.includes('5h') || text.includes('session')) {
@@ -304,8 +307,60 @@ export async function fetchAntigravityQuotaFromServers(
   return candidates.sort((a, b) => candidateScore(b) - candidateScore(a))[0].snapshot;
 }
 
+export function snapshotFromCliQuota(result: AntigravityCliQuotaResult | null): ProviderQuotaSnapshot | null {
+  const entries = result ? parseAntigravityQuotaSummary(result.summary) : [];
+  if (!result || entries.length === 0) return null;
+  return {
+    provider: 'antigravity',
+    source: result.fromCache ? 'cache' : 'localCli',
+    capturedAt: result.capturedAt,
+    entries,
+    status: result.refreshFailed
+      ? { connected: false, code: 'cached', label: 'Cached', detail: 'CLI quota refresh failed; showing the recent snapshot.', severity: 'warning' }
+      : { connected: true, code: result.fromCache ? 'cached' : 'connected', label: result.fromCache ? 'Cached' : 'Connected', severity: 'ok' },
+  };
+}
+
+/**
+ * Picks the quota source within the scan deadline. The CLI wins whenever it answers in time.
+ * A usable RPC snapshot is returned without waiting for a slow CLI; that CLI run keeps going
+ * in the background and fills the CLI cache for the next refresh.
+ */
+export async function selectAntigravityQuotaSnapshot(
+  cliPending: Promise<ProviderQuotaSnapshot | null>,
+  rpcPending: Promise<ProviderQuotaSnapshot | null>,
+  stopAt: number,
+): Promise<ProviderQuotaSnapshot | null> {
+  let cli: ProviderQuotaSnapshot | null | undefined;
+  let rpc: ProviderQuotaSnapshot | null | undefined;
+  const pick = (): ProviderQuotaSnapshot | null | undefined => {
+    if (cli) return cli;
+    if (rpc && rpc.entries.length > 0) return rpc;
+    if (cli === null && rpc !== undefined) return rpc;
+    return undefined;
+  };
+  const picked = await new Promise<ProviderQuotaSnapshot | null | undefined>(resolve => {
+    const timer = setTimeout(() => resolve(undefined), Math.max(0, stopAt - Date.now()));
+    timer.unref?.();
+    const settle = () => {
+      const value = pick();
+      if (value === undefined) return;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    cliPending.catch(() => null).then(value => { cli = value; settle(); });
+    rpcPending.catch(() => null).then(value => { rpc = value; settle(); });
+  });
+  if (picked !== undefined) return picked;
+  // Deadline reached: the RPC path is bounded by the same deadline, so it settles shortly.
+  return cli ?? await rpcPending.catch(() => null);
+}
+
 export async function fetchAntigravityQuota(ctx: ProviderContext): Promise<ProviderQuotaSnapshot | null> {
   const stopAt = deadlineMs(ctx);
-  const servers = await findAntigravityServersCached(ctx.nowMs, remainingTimeoutMs(stopAt));
-  return fetchAntigravityQuotaFromServers(ctx, servers, stopAt);
+  // The CLI may need longer than the scan budget to start; it is never awaited past the deadline.
+  const cliPending = readAntigravityCliQuota(ctx.force, CLI_QUOTA_TIMEOUT_MS).then(snapshotFromCliQuota);
+  const rpcPending = findAntigravityServersCached(ctx.nowMs, remainingTimeoutMs(stopAt))
+    .then(servers => fetchAntigravityQuotaFromServers(ctx, servers, stopAt));
+  return selectAntigravityQuotaSnapshot(cliPending, rpcPending, stopAt);
 }
