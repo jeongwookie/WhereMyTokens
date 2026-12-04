@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { parseAgyUsageJson, createAntigravityCliQuotaReader } from '../dist/main/providers/antigravity/cliQuota.js';
-import { parseAntigravityQuotaSummary } from '../dist/main/providers/antigravity/quota.js';
+import { parseAgyUsageJson, createAntigravityCliQuotaReader, cliRetryDelayMs } from '../dist/main/providers/antigravity/cliQuota.js';
+import { parseAntigravityQuotaSummary, selectAntigravityQuotaSnapshot } from '../dist/main/providers/antigravity/quota.js';
 import quotaDomain from '../dist/shared/quotaDomain.js';
 
 const { validateProviderQuotaSnapshot } = quotaDomain;
@@ -168,4 +168,62 @@ test('overlapping CLI quota requests share one invocation', async () => {
   assert.equal(calls, 1);
   release({ groups: [{ displayName: 'Gemini Models', buckets: [{ remainingFraction: 1 }] }] });
   assert.deepEqual(await first, await second);
+});
+
+test('failed CLI attempts back off for background refreshes but not past the manual minimum interval', async () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 10].map(cliRetryDelayMs), [15_000, 15_000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
+  let now = 0;
+  let calls = 0;
+  const read = createAntigravityCliQuotaReader(async () => { calls++; return null; }, () => now);
+  await read();
+  now += 15_000;
+  await read();
+  assert.equal(calls, 2, 'first retry after 15s');
+  now += 15_000;
+  await read();
+  assert.equal(calls, 2, 'second failure doubles the background delay');
+  await read(true);
+  assert.equal(calls, 3, 'manual refresh bypasses the backoff');
+  now += 14_999;
+  await read(true);
+  assert.equal(calls, 3, 'manual refresh still respects the 15s minimum interval');
+});
+
+function quotaSnapshot(source, entryCount = 1) {
+  return {
+    provider: 'antigravity',
+    source,
+    capturedAt: 0,
+    entries: Array.from({ length: entryCount }, (_, i) => ({ key: source + i })),
+    status: { connected: entryCount > 0, code: entryCount > 0 ? 'connected' : 'not-running', severity: entryCount > 0 ? 'ok' : 'warning' },
+  };
+}
+const never = new Promise(() => {});
+const later = (ms, value) => new Promise(resolve => setTimeout(() => resolve(value), ms));
+
+test('quota selection prefers a CLI snapshot that answers within the deadline', async () => {
+  const picked = await selectAntigravityQuotaSnapshot(later(5, quotaSnapshot('localCli')), Promise.resolve(quotaSnapshot('localRpc', 0)), Date.now() + 1_000);
+  assert.equal(picked.source, 'localCli');
+});
+
+test('quota selection returns a usable RPC snapshot without waiting for a slow CLI', async () => {
+  const started = Date.now();
+  const picked = await selectAntigravityQuotaSnapshot(never, Promise.resolve(quotaSnapshot('localRpc')), Date.now() + 5_000);
+  assert.equal(picked.source, 'localRpc');
+  assert.ok(Date.now() - started < 1_000);
+});
+
+test('quota selection stops waiting for the CLI at the deadline and keeps the RPC status', async () => {
+  const started = Date.now();
+  const picked = await selectAntigravityQuotaSnapshot(never, Promise.resolve(quotaSnapshot('localRpc', 0)), Date.now() + 50);
+  assert.equal(picked.status.code, 'not-running');
+  assert.ok(Date.now() - started < 1_000);
+});
+
+test('quota selection falls back to RPC as soon as the CLI fails', async () => {
+  const started = Date.now();
+  const picked = await selectAntigravityQuotaSnapshot(Promise.resolve(null), later(5, quotaSnapshot('localRpc', 0)), Date.now() + 5_000);
+  assert.equal(picked.status.code, 'not-running');
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(await selectAntigravityQuotaSnapshot(Promise.reject(new Error('cli')), Promise.reject(new Error('rpc')), Date.now() + 5_000), null);
 });

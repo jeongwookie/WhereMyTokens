@@ -8,7 +8,9 @@ import type { AntigravityQuotaSummaryResponse } from './types';
 const execFileAsync = promisify(execFile);
 const CLI_CACHE_MS = 60_000;
 const CLI_MIN_RETRY_MS = 15_000;
+const CLI_MAX_RETRY_MS = 5 * 60_000;
 const MAX_CLI_OUTPUT_BYTES = 512 * 1024;
+export const CLI_QUOTA_TIMEOUT_MS = 25_000;
 
 export interface AntigravityCliQuotaResult {
   summary: AntigravityQuotaSummaryResponse;
@@ -68,15 +70,20 @@ export function parseAgyUsageJson(value: unknown): AntigravityQuotaSummaryRespon
   return { groups };
 }
 
-function executableCandidates(): string[] {
-  const localAppData = process.env.LOCALAPPDATA;
-  const directories = [
-    join(homedir(), '.gemini', 'bin'),
-    ...(localAppData ? [join(localAppData, 'agy', 'bin')] : []),
-    ...(process.env.PATH ?? '').split(delimiter).map(value => value.trim().replace(/^"|"$/g, '')),
-  ];
+function agyExecutablesIn(directories: readonly string[]): string[] {
   return [...new Set(directories.filter(directory => isAbsolute(directory)).map(directory => join(directory, 'agy.exe')))]
     .filter(file => existsSync(file));
+}
+
+function executableCandidates(): string[] {
+  const localAppData = process.env.LOCALAPPDATA;
+  const installed = agyExecutablesIn([
+    join(homedir(), '.gemini', 'bin'),
+    ...(localAppData ? [join(localAppData, 'agy', 'bin')] : []),
+  ]);
+  // PATH is searched only when no agy.exe exists in a known install directory.
+  if (installed.length > 0) return installed;
+  return agyExecutablesIn((process.env.PATH ?? '').split(delimiter).map(value => value.trim().replace(/^"|"$/g, '')));
 }
 
 async function queryAgyQuota(timeoutMs: number): Promise<AntigravityQuotaSummaryResponse | null> {
@@ -101,10 +108,20 @@ async function queryAgyQuota(timeoutMs: number): Promise<AntigravityQuotaSummary
   return null;
 }
 
-/** A bounded, deduplicated CLI fetch; manual refresh skips cache TTL but not the retry guard. */
+/** Delay before the next background attempt: 15s, doubling per consecutive failure, capped at 5 minutes. */
+export function cliRetryDelayMs(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 1) return CLI_MIN_RETRY_MS;
+  return Math.min(CLI_MAX_RETRY_MS, CLI_MIN_RETRY_MS * 2 ** (consecutiveFailures - 1));
+}
+
+/**
+ * A bounded, deduplicated CLI fetch. Manual refresh skips the cache TTL and the failure
+ * backoff, but never the 15-second minimum interval between attempts.
+ */
 export function createAntigravityCliQuotaReader(query = queryAgyQuota, clock = Date.now) {
   let lastAttemptAt: number | null = null;
   let lastAttemptFailed = false;
+  let consecutiveFailures = 0;
   let cached: { at: number; value: AntigravityQuotaSummaryResponse } | null = null;
   let inFlight: Promise<AntigravityCliQuotaResult | null> | null = null;
 
@@ -112,16 +129,18 @@ export function createAntigravityCliQuotaReader(query = queryAgyQuota, clock = D
     ? { summary: cached.value, capturedAt: cached.at, fromCache: true, refreshFailed: lastAttemptFailed }
     : null;
 
-  return async (force = false, timeoutMs = 25_000): Promise<AntigravityCliQuotaResult | null> => {
+  return async (force = false, timeoutMs = CLI_QUOTA_TIMEOUT_MS): Promise<AntigravityCliQuotaResult | null> => {
     if (inFlight) return inFlight;
     const previous = cachedResult();
     if (!force && previous) return previous;
     const now = clock();
-    if ((lastAttemptAt !== null && now - lastAttemptAt < CLI_MIN_RETRY_MS) || timeoutMs <= 0) return previous;
+    const retryDelayMs = force ? CLI_MIN_RETRY_MS : cliRetryDelayMs(consecutiveFailures);
+    if ((lastAttemptAt !== null && now - lastAttemptAt < retryDelayMs) || timeoutMs <= 0) return previous;
 
     lastAttemptAt = now;
     inFlight = Promise.resolve().then(() => query(timeoutMs)).catch(() => null).then(value => {
       lastAttemptFailed = !value;
+      consecutiveFailures = value ? 0 : consecutiveFailures + 1;
       if (!value) return cachedResult();
       const capturedAt = clock();
       cached = { at: capturedAt, value };
